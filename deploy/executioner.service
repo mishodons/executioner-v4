@@ -1,0 +1,40 @@
+[Unit]
+Description=Trading Executioner v4
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__SERVICE_USER__
+Group=__SERVICE_USER__
+WorkingDirectory=__APP_DIR__
+
+# Load .env — pydantic-settings also reads it, but EnvironmentFile makes
+# vars visible via `systemctl show executioner` for debugging
+EnvironmentFile=__APP_DIR__/.env
+
+# --workers 1 is REQUIRED.
+# The engine holds all state (EngineState, ws_queues, detectors) in memory.
+# Multiple workers would each have a separate copy — orders would be missed.
+ExecStart=__APP_DIR__/.venv/bin/uvicorn main:app \
+    --host 0.0.0.0 \
+    --port 8000 \
+    --workers 1 \
+    --log-level info
+
+# Restart on any exit — crash, OOM, unhandled exception
+Restart=always
+RestartSec=5
+
+# Cap restart attempts: no more than 5 restarts in 60 seconds
+# If it keeps crashing, systemd stops trying and you get alerted via journalctl
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+# Send logs to systemd journal (view with: journalctl -fu executioner)
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=executioner
+
+[Install]
+WantedBy=multi-user.target

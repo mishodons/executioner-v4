@@ -61,6 +61,35 @@ class TradeSide(str, Enum):
     SHORT = "short"
 
 
+class SweepOutcome(str, Enum):
+    TRUE_SWEEP = "true_sweep"
+    FAILED_SWEEP = "failed_sweep"
+
+
+class HandpickedSweep(BaseModel):
+    id: str = Field(default_factory=lambda: str(uuid4()))
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+    symbol: str
+    timestamp_start: datetime
+    timestamp_end: datetime
+    liquidity_level: float
+    outcome_tag: SweepOutcome
+    session_tag: Optional[str] = None
+    meta: Optional[dict] = None
+
+
+class V4Metrics(BaseModel):
+    """Quantitative metrics captured at trade entry for AI-assisted analysis."""
+    wick_to_body_ratio: Optional[float] = None   # abs(wick_extreme - level) / abs(candle_open - candle_close)
+    volume_spike: Optional[float] = None          # breach_candle_volume / mean(prior_20_candle_volumes)
+    cvd_divergence: Optional[float] = None        # net CVD (buy - sell volume) during breach; positive = hidden absorption
+    time_below_seconds: Optional[float] = None    # seconds price spent below/above level before reclaim
+    conviction: str = "LOW"                       # "HIGH" | "LOW"
+    mfe: Optional[float] = None                   # Max Favorable Excursion from entry (price units)
+    mae: Optional[float] = None                   # Max Adverse Excursion from entry (price units, negative for longs)
+    params_snapshot: Optional[dict] = None        # active filter config at entry time (for post-hoc querying)
+
+
 class Setup(BaseModel):
     model_config = ConfigDict(use_enum_values=True)
 
@@ -113,6 +142,10 @@ class Setup(BaseModel):
     error_message: Optional[str] = None
     meta: Optional[dict] = None
 
+    # V4 analytics
+    v4_metrics: Optional[dict] = None      # serialised V4Metrics; use V4Metrics.model_validate(setup.v4_metrics)
+    chart_snapshot: Optional[list] = None  # list of OHLCV dicts: [{t, o, h, l, c, v}, ...]
+
     def r_multiple(self) -> Optional[float]:
         """Realized R-multiple. Positive = winner, negative = loser."""
         if self.realized_pnl is None or self.dollar_risk == 0:
@@ -124,6 +157,9 @@ class PriceUpdate(BaseModel):
     symbol: str
     price: float
     timestamp: datetime
+    # V4: aggressor side and size from the trades WebSocket feed
+    trade_side: Optional[str] = None   # "B" (buy) or "A" (sell) — Hyperliquid convention
+    trade_size: Optional[float] = None  # trade size in base asset units
 
 
 class AuditEvent(BaseModel):

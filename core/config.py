@@ -33,6 +33,7 @@ class Settings(BaseSettings):
     bad_filter_enabled: bool = False
     bad_filter_min_overshoot: float = 0.0
     bad_filter_max_sweep_seconds: float = 0.0
+    cvd_threshold: float = -10.0
 
     # Storage
     database_path: str = "trading_executioner.db"

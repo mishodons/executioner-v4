@@ -68,30 +68,41 @@ async def _reconcile_setup(
 
     # PENDING_ENTRY — check if fill happened while app was down
     if state == SetupState.PENDING_ENTRY:
-        if setup.hl_order_id_entry:
-            open_orders = await client.get_open_orders(setup.symbol)
-            open_ids = {str(o.get("oid")) for o in open_orders}
+        if not setup.hl_order_id_entry:
+            # Order was never placed (engine crashed between PENDING_ENTRY write and order placement).
+            # Transition to ERROR so the setup is no longer stuck.
+            sm.transition(setup, SetupState.ERROR,
+                          payload={"reconciled": True, "reason": "pending_entry_no_order_id"},
+                          source="reconciler")
+            report.anomalies.append(
+                f"Setup {setup.id}: stuck in PENDING_ENTRY with no entry order ID "
+                f"(engine likely restarted mid-entry) — transitioned to ERROR"
+            )
+            return
 
-            if setup.hl_order_id_entry not in open_ids:
-                position = await client.get_position(setup.symbol)
-                if position and abs(float(position.get("szi", 0))) > 0:
-                    entry_price = float(position.get("entryPx", 0))
-                    updated = setup.model_copy(update={"entry_price_actual": entry_price})
-                    db.save_setup(updated)
-                    sm.transition(updated, SetupState.FILLED,
-                                  payload={"reconciled": True, "entry_price": entry_price},
-                                  source="reconciler")
-                    report.actions.append(
-                        f"Setup {setup.id}: was PENDING_ENTRY, found filled position "
-                        f"at {entry_price} — transitioned to FILLED"
-                    )
-                else:
-                    sm.transition(setup, SetupState.REJECTED,
-                                  payload={"reconciled": True, "reason": "order_gone_no_position"},
-                                  source="reconciler")
-                    report.anomalies.append(
-                        f"Setup {setup.id}: entry order gone with no position — transitioned to REJECTED"
-                    )
+        open_orders = await client.get_open_orders(setup.symbol)
+        open_ids = {str(o.get("oid")) for o in open_orders}
+
+        if setup.hl_order_id_entry not in open_ids:
+            position = await client.get_position(setup.symbol)
+            if position and abs(float(position.get("szi", 0))) > 0:
+                entry_price = float(position.get("entryPx", 0))
+                updated = setup.model_copy(update={"entry_price_actual": entry_price})
+                db.save_setup(updated)
+                sm.transition(updated, SetupState.FILLED,
+                              payload={"reconciled": True, "entry_price": entry_price},
+                              source="reconciler")
+                report.actions.append(
+                    f"Setup {setup.id}: was PENDING_ENTRY, found filled position "
+                    f"at {entry_price} — transitioned to FILLED"
+                )
+            else:
+                sm.transition(setup, SetupState.REJECTED,
+                              payload={"reconciled": True, "reason": "order_gone_no_position"},
+                              source="reconciler")
+                report.anomalies.append(
+                    f"Setup {setup.id}: entry order gone with no position — transitioned to REJECTED"
+                )
         return
 
     # OPEN / TP_HIT states — verify position + orders still exist

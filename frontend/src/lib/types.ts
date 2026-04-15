@@ -47,6 +47,28 @@ export interface Setup {
   paper_mode: boolean
   error_message: string | null
   r_multiple: number | null
+  // V4 analytics
+  v4_metrics: V4Metrics | null
+  chart_snapshot: OHLCVCandle[] | null
+}
+
+export interface V4Metrics {
+  wick_to_body_ratio: number | null
+  volume_spike: number | null
+  cvd_divergence: number | null
+  time_below_seconds: number | null
+  conviction: 'HIGH' | 'LOW'
+  mfe: number | null
+  mae: number | null
+}
+
+export interface OHLCVCandle {
+  t: number   // open time ms
+  o: number
+  h: number
+  l: number
+  c: number
+  v: number
 }
 
 // ---------------------------------------------------------------------------

@@ -14,13 +14,15 @@ from core.models import (
     SetupState,
     ACTIVE_STATES,
     TERMINAL_STATES,
+    HandpickedSweep,
+    SweepOutcome,
 )
 
 _lock = threading.Lock()
 _conn: Optional[sqlite3.Connection] = None
 
 # Current schema version — increment when adding migrations
-_SCHEMA_VERSION = 3
+_SCHEMA_VERSION = 5
 
 # Resolve database path: if relative, anchor it to this file's directory so
 # the DB is always found regardless of the working directory uvicorn was
@@ -150,6 +152,34 @@ CREATE TABLE IF NOT EXISTS price_snapshots (
 CREATE INDEX IF NOT EXISTS idx_price_snapshots_symbol_ts ON price_snapshots(symbol, timestamp);
 """
 
+# ---------------------------------------------------------------------------
+# Migration to version 4: add v4_metrics and chart_snapshot columns
+# ---------------------------------------------------------------------------
+
+_MIGRATION_V4_COLUMNS = [
+    "ALTER TABLE setups ADD COLUMN v4_metrics     TEXT",
+    "ALTER TABLE setups ADD COLUMN chart_snapshot TEXT",
+]
+
+# ---------------------------------------------------------------------------
+# Migration to version 5: add handpicked_sweeps table
+# ---------------------------------------------------------------------------
+
+_MIGRATION_V5_SWEEPS = """
+CREATE TABLE IF NOT EXISTS handpicked_sweeps (
+    id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    timestamp_start TEXT NOT NULL,
+    timestamp_end TEXT NOT NULL,
+    liquidity_level REAL NOT NULL,
+    outcome_tag TEXT NOT NULL,
+    session_tag TEXT,
+    meta TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_sweeps_symbol ON handpicked_sweeps(symbol);
+"""
+
 
 def initialize_db() -> None:
     conn = _get_conn()
@@ -166,6 +196,22 @@ def initialize_db() -> None:
         if current_version < 2:
             conn.executescript(_MIGRATION_V2)
             conn.execute("UPDATE schema_version SET version=2")
+
+        if current_version < 4:
+            # ALTER TABLE does not support IF NOT EXISTS; check columns first
+            existing = {
+                row[1]
+                for row in conn.execute("PRAGMA table_info(setups)").fetchall()
+            }
+            for stmt in _MIGRATION_V4_COLUMNS:
+                col = stmt.split()[-2]  # last two words: <colname> <type>
+                if col not in existing:
+                    conn.execute(stmt)
+            conn.execute("INSERT OR REPLACE INTO schema_version VALUES (4)")
+
+        if current_version < 5:
+            conn.executescript(_MIGRATION_V5_SWEEPS)
+            conn.execute("INSERT OR REPLACE INTO schema_version VALUES (5)")
 
         conn.commit()
 
@@ -191,6 +237,10 @@ def _row_to_setup(row: sqlite3.Row) -> Setup:
     d["paper_mode"] = bool(d.get("paper_mode", 1))
     meta_raw = d.get("meta")
     d["meta"] = json.loads(meta_raw) if meta_raw else None
+    v4m_raw = d.get("v4_metrics")
+    d["v4_metrics"] = json.loads(v4m_raw) if v4m_raw else None
+    snap_raw = d.get("chart_snapshot")
+    d["chart_snapshot"] = json.loads(snap_raw) if snap_raw else None
     return Setup(**d)
 
 
@@ -236,6 +286,8 @@ def _setup_to_params(s: Setup) -> dict:
         "paper_mode": int(s.paper_mode),
         "error_message": s.error_message,
         "meta": json.dumps(s.meta) if s.meta else None,
+        "v4_metrics": json.dumps(s.v4_metrics) if s.v4_metrics else None,
+        "chart_snapshot": json.dumps(s.chart_snapshot) if s.chart_snapshot else None,
     }
 
 
@@ -244,7 +296,17 @@ def _setup_to_params(s: Setup) -> dict:
 # ---------------------------------------------------------------------------
 
 _UPSERT_SETUP = """
-INSERT INTO setups VALUES (
+INSERT INTO setups (
+    id, created_at, updated_at, symbol, side, liquidity_level, dollar_risk,
+    state, wick_extreme, validity_candle, entry_price_actual, stop_price,
+    position_size, tp1_price, tp2_price, tp3_price,
+    tp1_size, tp2_size, tp3_size,
+    tp1_hit, tp2_hit, tp3_hit,
+    hl_order_id_entry, hl_order_id_sl,
+    hl_order_id_tp1, hl_order_id_tp2, hl_order_id_tp3,
+    realized_pnl, armed_at, triggered_at, filled_at, closed_at,
+    paper_mode, error_message, meta, v4_metrics, chart_snapshot
+) VALUES (
     :id, :created_at, :updated_at, :symbol, :side, :liquidity_level, :dollar_risk,
     :state, :wick_extreme, :validity_candle, :entry_price_actual, :stop_price,
     :position_size, :tp1_price, :tp2_price, :tp3_price,
@@ -253,7 +315,7 @@ INSERT INTO setups VALUES (
     :hl_order_id_entry, :hl_order_id_sl,
     :hl_order_id_tp1, :hl_order_id_tp2, :hl_order_id_tp3,
     :realized_pnl, :armed_at, :triggered_at, :filled_at, :closed_at,
-    :paper_mode, :error_message, :meta
+    :paper_mode, :error_message, :meta, :v4_metrics, :chart_snapshot
 )
 ON CONFLICT(id) DO UPDATE SET
     updated_at=excluded.updated_at, state=excluded.state,
@@ -269,7 +331,8 @@ ON CONFLICT(id) DO UPDATE SET
     realized_pnl=excluded.realized_pnl,
     armed_at=excluded.armed_at, triggered_at=excluded.triggered_at,
     filled_at=excluded.filled_at, closed_at=excluded.closed_at,
-    error_message=excluded.error_message, meta=excluded.meta
+    error_message=excluded.error_message, meta=excluded.meta,
+    v4_metrics=excluded.v4_metrics, chart_snapshot=excluded.chart_snapshot
 """
 
 _INSERT_AUDIT = """
@@ -456,3 +519,75 @@ def prune_price_snapshots(days: int = 7) -> int:
         )
         conn.commit()
     return cursor.rowcount
+
+
+# ---------------------------------------------------------------------------
+# Handpicked Sweeps (Research Lab)
+# ---------------------------------------------------------------------------
+
+def save_handpicked_sweep(sweep: HandpickedSweep) -> None:
+    conn = _get_conn()
+    params = {
+        "id": sweep.id,
+        "created_at": sweep.created_at.isoformat(),
+        "symbol": sweep.symbol,
+        "timestamp_start": sweep.timestamp_start.isoformat(),
+        "timestamp_end": sweep.timestamp_end.isoformat(),
+        "liquidity_level": sweep.liquidity_level,
+        "outcome_tag": sweep.outcome_tag.value,
+        "session_tag": sweep.session_tag,
+        "meta": json.dumps(sweep.meta) if sweep.meta else None,
+    }
+    stmt = """
+    INSERT INTO handpicked_sweeps (
+        id, created_at, symbol, timestamp_start, timestamp_end,
+        liquidity_level, outcome_tag, session_tag, meta
+    ) VALUES (
+        :id, :created_at, :symbol, :timestamp_start, :timestamp_end,
+        :liquidity_level, :outcome_tag, :session_tag, :meta
+    )
+    ON CONFLICT(id) DO UPDATE SET
+        timestamp_start=excluded.timestamp_start,
+        timestamp_end=excluded.timestamp_end,
+        liquidity_level=excluded.liquidity_level,
+        outcome_tag=excluded.outcome_tag,
+        session_tag=excluded.session_tag,
+        meta=excluded.meta
+    """
+    with _lock:
+        conn.execute(stmt, params)
+        conn.commit()
+
+
+def _row_to_handpicked_sweep(row: sqlite3.Row) -> HandpickedSweep:
+    d = dict(row)
+    d["created_at"] = datetime.fromisoformat(d["created_at"])
+    d["timestamp_start"] = datetime.fromisoformat(d["timestamp_start"])
+    d["timestamp_end"] = datetime.fromisoformat(d["timestamp_end"])
+    d["outcome_tag"] = SweepOutcome(d["outcome_tag"])
+    meta_raw = d.get("meta")
+    d["meta"] = json.loads(meta_raw) if meta_raw else None
+    return HandpickedSweep(**d)
+
+
+def load_all_handpicked_sweeps() -> list[HandpickedSweep]:
+    conn = _get_conn()
+    rows = conn.execute("SELECT * FROM handpicked_sweeps ORDER BY created_at DESC").fetchall()
+    return [_row_to_handpicked_sweep(r) for r in rows]
+
+
+def delete_handpicked_sweep(sweep_id: str) -> None:
+    conn = _get_conn()
+    with _lock:
+        conn.execute("DELETE FROM handpicked_sweeps WHERE id=?", (sweep_id,))
+        conn.commit()
+
+
+def patch_handpicked_sweep_meta(sweep_id: str, meta: dict) -> None:
+    conn = _get_conn()
+    with _lock:
+        conn.execute(
+            "UPDATE handpicked_sweeps SET meta=? WHERE id=?",
+            (json.dumps(meta), sweep_id),
+        )
+        conn.commit()

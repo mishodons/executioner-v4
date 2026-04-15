@@ -29,6 +29,7 @@ from core.config import settings
 from engine.engine_runner import EngineState, start_engine_tasks, stop_engine_tasks
 from api.setups import router as setups_router
 from api.ws import router as ws_router
+from api.research import router as research_router
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -78,6 +79,7 @@ app.add_middleware(
 
 # API routes
 app.include_router(setups_router, prefix="/api")
+app.include_router(research_router, prefix="/api")
 app.include_router(ws_router)
 
 # Serve React frontend in production (frontend/dist must exist)

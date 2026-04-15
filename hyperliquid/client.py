@@ -96,6 +96,64 @@ class HyperliquidClient:
             raise ValueError(f"Symbol {symbol!r} not found in Hyperliquid market data")
         return float(price_str)
 
+    async def get_candles(
+        self,
+        symbol: str,
+        interval: str = "1m",
+        n_candles: int = 40,
+    ) -> list[dict]:
+        """
+        Fetch recent OHLCV candles from Hyperliquid.
+
+        Returns a list of dicts: {t, o, h, l, c, v}
+          t → open time in ms (int)
+          o, h, l, c → OHLC prices (float)
+          v → volume in base asset units (float)
+
+        In paper mode returns an empty list — callers must handle gracefully.
+        """
+        if self._settings.paper_mode:
+            return []
+
+        import time as _time
+        end_ms = int(_time.time() * 1000)
+
+        interval_ms = {
+            "1m": 60_000,
+            "3m": 180_000,
+            "5m": 300_000,
+            "15m": 900_000,
+            "1h": 3_600_000,
+        }.get(interval, 60_000)
+
+        start_ms = end_ms - interval_ms * n_candles
+
+        await self._rate_limiter.acquire()
+        loop = asyncio.get_event_loop()
+        try:
+            raw = await loop.run_in_executor(
+                None,
+                lambda: self._info.candles_snapshot(symbol, interval, start_ms, end_ms),
+            )
+        except Exception as exc:
+            logger.warning("get_candles failed for %s: %s", symbol, exc)
+            return []
+
+        candles = []
+        for c in raw:
+            try:
+                candles.append({
+                    "t": int(c["t"]),
+                    "o": float(c["o"]),
+                    "h": float(c["h"]),
+                    "l": float(c["l"]),
+                    "c": float(c["c"]),
+                    "v": float(c["v"]),
+                })
+            except (KeyError, TypeError, ValueError):
+                continue
+        return candles
+
     # ------------------------------------------------------------------
     # Order placement
     # ------------------------------------------------------------------
@@ -313,6 +371,8 @@ class HyperliquidClient:
                                     symbol=coin,
                                     price=price,
                                     timestamp=ts,
+                                    trade_side=trade.get("side"),
+                                    trade_size=float(trade["sz"]) if trade.get("sz") else None,
                                 ))
                         except Exception:
                             logger.exception("Error processing WebSocket message")

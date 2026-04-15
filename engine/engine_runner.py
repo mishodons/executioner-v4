@@ -88,7 +88,7 @@ async def start_engine_tasks(engine: EngineState) -> None:
         engine.paper = PaperEngine()
         engine.client.set_paper_engine(engine.paper)
 
-    engine.order_mgr = OrderManager(engine.client)
+    engine.order_mgr = OrderManager(engine.client, settings)
     engine.feed_mgr = FeedManager()
 
     # Reconcile before starting the feed
@@ -309,12 +309,15 @@ async def _price_dispatcher(update, engine: EngineState) -> None:
         except Exception:
             pass  # never crash the engine over a price snapshot
 
-    # Run trigger detectors
+    # Run trigger detectors — pass trade_side/trade_size for CVD accumulation
+    trade_side = getattr(update, "trade_side", None)
+    trade_size = getattr(update, "trade_size", None)
+
     for setup_id, detector in list(engine.detectors.items()):
         if detector.symbol != symbol:
             continue
 
-        result = detector.on_price_tick(price, now)
+        result = detector.on_price_tick(price, now, trade_side, trade_size)
 
         if result.action == TriggerAction.NONE:
             continue
@@ -353,15 +356,36 @@ async def _price_dispatcher(update, engine: EngineState) -> None:
                 db.save_setup(fresh)
             triggered = sm.transition(fresh, SetupState.TRIGGERED,
                                       payload={"price": price, "wick_extreme": result.wick_extreme})
-            logger.info("Setup %s TRIGGERED @ %.4f", setup_id, price)
+            logger.info("Setup %s TRIGGERED @ %.4f (time_below=%.1fs cvd=%.4f)",
+                        setup_id, price,
+                        result.time_below_seconds or 0,
+                        result.cvd_change or 0)
             notify_subscribers(engine, WSSetupUpdated(setup=triggered).model_dump(mode="json"))
 
-            # Semaphore limits concurrent order execution tasks
-            async def _run_entry(t: Setup) -> None:
+            # Capture V4 trigger metrics in closure for execute_entry
+            _time_below = result.time_below_seconds
+            _cvd_change = result.cvd_change
+
+            async def _run_entry(t: Setup, tb=_time_below, cvd=_cvd_change) -> None:
                 async with engine.semaphore:
                     assert engine.order_mgr is not None
-                    final = await engine.order_mgr.execute_entry(t)
-                    notify_subscribers(engine, WSSetupUpdated(setup=final).model_dump(mode="json"))
+                    try:
+                        final = await engine.order_mgr.execute_entry(
+                            t,
+                            time_below_seconds=tb,
+                            cvd_change=cvd,
+                        )
+                        notify_subscribers(engine, WSSetupUpdated(setup=final).model_dump(mode="json"))
+                    except Exception as exc:
+                        logger.exception("execute_entry failed for setup %s: %s", t.id, exc)
+                        fresh = db.load_setup(t.id)
+                        if fresh and SetupState(fresh.state) == SetupState.PENDING_ENTRY:
+                            errored = sm.transition(
+                                fresh, SetupState.ERROR,
+                                payload={"reason": "execute_entry_exception", "error": str(exc)},
+                                source="engine",
+                            )
+                            notify_subscribers(engine, WSSetupUpdated(setup=errored).model_dump(mode="json"))
 
             asyncio.create_task(_run_entry(triggered), name=f"entry_{setup_id}")
 

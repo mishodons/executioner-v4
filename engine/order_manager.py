@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Callable, Coroutine, Optional
 
 import core.database as db
 import core.state_machine as sm
+from core.config import Settings
 from core.exceptions import OrderPlacementError, RiskValidationError
-from core.models import AuditEvent, Setup, SetupState, TradeSide
+from core.models import AuditEvent, Setup, SetupState, TradeSide, V4Metrics
 from engine.position_sizer import compute_position_size, compute_tp_levels
 from hyperliquid.client import HyperliquidClient
 
@@ -28,6 +29,10 @@ _TP_ORDER_TO_HIT: dict[str, str] = {
     "hl_order_id_tp2": "tp2_hit",
     "hl_order_id_tp3": "tp3_hit",
 }
+
+# V4 conviction thresholds
+_HIGH_CONVICTION_MAX_SECONDS = 60.0      # breach must resolve in < 60s
+_HIGH_CONVICTION_MIN_VOLUME_SPIKE = 1.0  # breach candle must be 1× average volume (lab-optimized)
 
 
 async def _retry_api_call(
@@ -66,20 +71,30 @@ async def _retry_api_call(
 
 
 class OrderManager:
-    def __init__(self, client: HyperliquidClient) -> None:
+    def __init__(self, client: HyperliquidClient, settings: Settings) -> None:
         self._client = client
+        self._settings = settings
 
     # ------------------------------------------------------------------
     # Entry
     # ------------------------------------------------------------------
 
-    async def execute_entry(self, setup: Setup) -> Setup:
+    async def execute_entry(
+        self,
+        setup: Setup,
+        time_below_seconds: Optional[float] = None,
+        cvd_change: Optional[float] = None,
+    ) -> Setup:
         """
         TRIGGERED → PENDING_ENTRY → FILLED → STOP_PLACED → TAKE_PROFITS_PLACED → OPEN
+
+        V4 additions:
+        - time_below_seconds and cvd_change forwarded from TriggerDetector
+        - _capture_v4_metrics() called after fill to store chart snapshot and metrics
         If any step fails, transitions to ERROR and attempts to close the position.
         """
         setup = sm.transition(setup, SetupState.PENDING_ENTRY,
-                              payload={"wick_extreme": setup.wick_extreme})
+                               payload={"wick_extreme": setup.wick_extreme})
 
         side_str = setup.side if isinstance(setup.side, str) else setup.side.value
         entry_side = TradeSide(side_str)
@@ -110,7 +125,7 @@ class OrderManager:
                 label=f"market_entry:{setup.id}",
             )
         except Exception as exc:
-            logger.error("Entry order failed for setup %s: %s", setup.id, exc)
+            logger.error("Entry order failed for setup %s: %s", setup.id, exc, exc_info=True)
             return sm.transition(
                 setup, SetupState.ERROR,
                 payload={"error": str(exc), "stage": "entry_order"},
@@ -141,6 +156,14 @@ class OrderManager:
             size_increment=_DEFAULT_INCREMENT,
         )
 
+        # --- V4: Capture metrics and chart snapshot (best-effort, never blocks trade) ---
+        v4_metrics_dict, chart_snapshot = await self._capture_v4_metrics(
+            setup=setup,
+            fill_price=fill_price,
+            time_below_seconds=time_below_seconds,
+            cvd_change=cvd_change,
+        )
+
         updated = setup.model_copy(update={
             "hl_order_id_entry": result["order_id"],
             "entry_price_actual": fill_price,
@@ -152,11 +175,13 @@ class OrderManager:
             "tp1_size": tp.tp1_size,
             "tp2_size": tp.tp2_size,
             "tp3_size": tp.tp3_size,
+            "v4_metrics": v4_metrics_dict,
+            "chart_snapshot": chart_snapshot,
         })
         db.save_setup(updated)
 
         setup = sm.transition(updated, SetupState.FILLED,
-                              payload={"fill_price": fill_price, "size": exact_size})
+                               payload={"fill_price": fill_price, "size": exact_size})
 
         db.append_audit_event(AuditEvent(
             setup_id=setup.id,
@@ -165,7 +190,9 @@ class OrderManager:
                      "fill_price": fill_price, "size": exact_size},
             source="engine",
         ))
-        logger.info("Setup %s FILLED @ %.4f size=%.4f", setup.id, fill_price, exact_size)
+        logger.info("Setup %s FILLED @ %.4f size=%.4f conviction=%s",
+                    setup.id, fill_price, exact_size,
+                    (v4_metrics_dict or {}).get("conviction", "?"))
 
         setup = await self.place_stop_loss(setup)
         if SetupState(setup.state) == SetupState.ERROR:
@@ -214,7 +241,7 @@ class OrderManager:
             source="engine",
         ))
         setup = sm.transition(updated, SetupState.STOP_PLACED,
-                              payload={"stop_price": setup.stop_price})
+                               payload={"stop_price": setup.stop_price})
         logger.info("Setup %s SL placed @ %.4f", setup.id, setup.stop_price)
         return setup
 
@@ -294,8 +321,6 @@ class OrderManager:
 
         if which_tp == 3:
             # Validate that TP1 and TP2 were actually hit before declaring full close.
-            # If not (e.g. the exchange silently cancelled them), log a warning so
-            # the user knows the PnL calculation may be incomplete.
             if not setup.tp1_hit:
                 logger.warning(
                     "Setup %s TP3 hit but TP1 was never recorded — "
@@ -325,7 +350,15 @@ class OrderManager:
 
             await self._cancel_sl(setup)
             realized = self._compute_realized_pnl(setup)
-            final = setup.model_copy(update={"realized_pnl": realized, "closed_at": datetime.utcnow()})
+
+            # V4: compute MFE/MAE and merge into existing metrics
+            updated_with_close = setup.model_copy(update={"closed_at": datetime.utcnow()})
+            metrics = self._compute_mfe_mae(updated_with_close)
+
+            final = updated_with_close.model_copy(update={
+                "realized_pnl": realized,
+                "v4_metrics": metrics,
+            })
             db.save_setup(final)
             setup = sm.transition(final, SetupState.STOPPED,
                                   payload={"reason": "all_tps_hit", "realized_pnl": realized})
@@ -344,10 +377,18 @@ class OrderManager:
                     pass
 
         realized = self._compute_realized_pnl(setup)
-        updated = setup.model_copy(update={"realized_pnl": realized, "closed_at": datetime.utcnow()})
+
+        # V4: compute MFE/MAE and merge into existing metrics
+        updated_with_close = setup.model_copy(update={"closed_at": datetime.utcnow()})
+        metrics = self._compute_mfe_mae(updated_with_close)
+
+        updated = updated_with_close.model_copy(update={
+            "realized_pnl": realized,
+            "v4_metrics": metrics,
+        })
         db.save_setup(updated)
         setup = sm.transition(updated, SetupState.STOPPED,
-                              payload={"reason": "stop_hit", "realized_pnl": realized})
+                               payload={"reason": "stop_hit", "realized_pnl": realized})
         logger.info("Setup %s STOPPED. PnL=%.2f", setup.id, realized or 0)
         return setup
 
@@ -406,6 +447,115 @@ class OrderManager:
                                            "possibly_live_orders": pending_ids},
                                   source="user")
         return setup
+
+    # ------------------------------------------------------------------
+    # V4: Metric capture
+    # ------------------------------------------------------------------
+
+    async def _capture_v4_metrics(
+        self,
+        setup: Setup,
+        fill_price: float,
+        time_below_seconds: Optional[float],
+        cvd_change: Optional[float],
+    ) -> tuple[Optional[dict], Optional[list]]:
+        """
+        Fetch OHLCV chart snapshot and compute v4 metrics at trade entry.
+
+        Returns (v4_metrics_dict, chart_snapshot_list).
+        Both are None-safe — a failure here NEVER blocks the trade.
+        """
+        try:
+            candles = await self._client.get_candles(setup.symbol, "1m", 40)
+            
+            # Build metrics from trigger data
+            metrics = V4Metrics(
+                time_below_seconds=time_below_seconds,
+                cvd_divergence=cvd_change,
+            )
+
+            if candles and setup.validity_candle is not None and setup.wick_extreme is not None:
+                # Find the 1m candle that contains the breach moment
+                breach_ts_ms = int(setup.validity_candle.timestamp() * 1000)
+                breach_candle = None
+                for c in candles:
+                    if c["t"] <= breach_ts_ms < c["t"] + 60_000:
+                        breach_candle = c
+                        break
+                # Fallback: closest candle by timestamp
+                if breach_candle is None:
+                    breach_candle = min(candles, key=lambda c: abs(c["t"] - breach_ts_ms))
+
+                # Wick-to-body ratio
+                body_size = abs(breach_candle["o"] - breach_candle["c"])
+                overshoot = abs(setup.wick_extreme - setup.liquidity_level)
+                if body_size > 0:
+                    metrics.wick_to_body_ratio = round(overshoot / body_size, 3)
+
+                # Volume spike vs prior candles
+                prior_volumes = [c["v"] for c in candles if c["t"] < breach_candle["t"]]
+                if prior_volumes:
+                    avg_vol = sum(prior_volumes) / len(prior_volumes)
+                    if avg_vol > 0:
+                        metrics.volume_spike = round(breach_candle["v"] / avg_vol, 3)
+
+            # Conviction scoring
+            is_high = (
+                time_below_seconds is not None and time_below_seconds < _HIGH_CONVICTION_MAX_SECONDS
+                and cvd_change is not None and cvd_change > 0
+                and metrics.volume_spike is not None and metrics.volume_spike >= _HIGH_CONVICTION_MIN_VOLUME_SPIKE
+            )
+            metrics.conviction = "HIGH" if is_high else "LOW"
+
+            # Snapshot the active filter config so each setup records the thresholds in play
+            metrics.params_snapshot = {
+                "bad_filter_max_sweep_seconds": self._settings.bad_filter_max_sweep_seconds,
+                "bad_filter_min_overshoot": self._settings.bad_filter_min_overshoot,
+                "reentry_candle_window": self._settings.reentry_candle_window,
+                "volume_spike_min": _HIGH_CONVICTION_MIN_VOLUME_SPIKE,
+                "cvd_threshold": self._settings.cvd_threshold,
+            }
+
+            return metrics.model_dump(), candles if candles else None
+            
+        except Exception as exc:
+            logger.warning("V4: _capture_v4_metrics failed for setup %s: %s", setup.id, exc, exc_info=True)
+            return None, None
+
+    def _compute_mfe_mae(self, setup: Setup) -> Optional[dict]:
+        """
+        Compute Max Favorable/Adverse Excursion from stored price_snapshots.
+
+        Called at trade close (filled_at → closed_at window).
+        Returns the updated v4_metrics dict with mfe/mae merged in.
+        """
+        if setup.entry_price_actual is None or setup.filled_at is None:
+            return setup.v4_metrics
+
+        closed_at = setup.closed_at or datetime.utcnow()
+        side_str = setup.side if isinstance(setup.side, str) else setup.side.value
+
+        try:
+            history = db.load_price_history(setup.symbol, setup.filled_at, closed_at)
+        except Exception:
+            return setup.v4_metrics
+
+        if not history:
+            return setup.v4_metrics
+
+        entry = setup.entry_price_actual
+        if side_str == "long":
+            mfe = max(price - entry for _, price in history)
+            mae = min(price - entry for _, price in history)
+        else:
+            mfe = max(entry - price for _, price in history)
+            mae = min(entry - price for _, price in history)
+
+        # Merge into existing v4_metrics (set at entry)
+        existing = dict(setup.v4_metrics) if setup.v4_metrics else {}
+        existing["mfe"] = round(mfe, 6)
+        existing["mae"] = round(mae, 6)
+        return existing
 
     # ------------------------------------------------------------------
     # Internal helpers
